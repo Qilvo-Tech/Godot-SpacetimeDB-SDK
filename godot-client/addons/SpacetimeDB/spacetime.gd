@@ -113,7 +113,7 @@ func _on_check_uri():
 
 ## Programmatic regen entry point.
 ## Returns the same status Dictionary as `_on_generate_schema()`, plus a file diff against the
-## previous on-disk binding set so callers (e.g. the AI Bridge MCP tool) don't have to scrape UI logs.
+## previous on-disk binding set so callers don't have to scrape UI logs.
 func regenerate_bindings() -> Dictionary:
 	if plugin_config == null or plugin_config.module_configs.is_empty():
 		return {
@@ -191,12 +191,17 @@ func _on_generate_schema() -> Dictionary:
 		var empty_files: Array[String] = []
 		return {"success": false, "errors": errors, "generated_files": empty_files}
 
+	# A scan can start while the schema requests are pending. Let the editor
+	# finish indexing before replacing or deleting files it may still be reading.
+	var filesystem := EditorInterface.get_resource_filesystem()
+	while filesystem.is_scanning():
+		await get_tree().process_frame
+
 	var codegen := SpacetimeCodegen.new(BINDINGS_SCHEMA_PATH)
 	codegen._plugin_config = plugin_config
 	var generated_files: Array[String] = codegen.generate_bindings()
 
-	_cleanup_unused_classes(BINDINGS_SCHEMA_PATH, generated_files)
-	_check_uid_collisions()
+	var removed := _cleanup_unused_classes(BINDINGS_SCHEMA_PATH, generated_files)
 
 	if DirAccess.dir_exists_absolute(LEGACY_DATA_PATH):
 		print_log("Removing legacy data directory: %s" % LEGACY_DATA_PATH)
@@ -211,10 +216,9 @@ func _on_generate_schema() -> Dictionary:
 
 	if not ProjectSettings.has_setting(setting_name):
 		add_autoload_singleton(AUTOLOAD_NAME, AUTOLOAD_PATH)
-	while get_editor_interface().get_resource_filesystem().is_scanning():
-		print_log("Waiting for auto scan to finish")
-		continue
-	get_editor_interface().get_resource_filesystem().scan()
+	if codegen.bindings_changed or removed:
+		# The previous scan thread may still need to be joined this frame.
+		filesystem.scan.call_deferred()
 	print_log("Code generation complete!")
 	return {"success": true, "errors": errors, "generated_files": generated_files}
 
@@ -232,50 +236,19 @@ func _collect_gd_files_recursive(dir_path: String, out: Array[String]) -> void:
 		_collect_gd_files_recursive("%s/%s" % [dir_path, sub], out)
 
 
-## Walks `dir_path` recursively and appends every file ending in `suffix` to `out`.
-func _collect_files_by_suffix(dir_path: String, suffix: String, out: Array[String]) -> void:
-	var dir := DirAccess.open(dir_path)
-	if not dir:
-		return
-	for file_name: String in dir.get_files():
-		if file_name.ends_with(suffix):
-			out.append("%s/%s" % [dir_path, file_name])
-	for sub: String in dir.get_directories():
-		_collect_files_by_suffix("%s/%s" % [dir_path, sub], suffix, out)
-
-
-## Deterministic binding uids share the full 63-bit id space with Godot's
-## randomly-minted uids, so a clash is possible (~1e-13) — and because our ids
-## are deterministic, a clash would reproduce on every clone. Scan the whole
-## project for duplicate uid ids and shout loudly if any exist. If this ever
-## fires, salt `_stable_uid_id` (e.g. prefix a version byte) and regenerate.
-func _check_uid_collisions() -> void:
-	var uid_files: Array[String] = []
-	_collect_files_by_suffix("res://", ".uid", uid_files)
-	var seen: Dictionary[int, String] = {}
-	for path: String in uid_files:
-		var text := FileAccess.get_file_as_string(path).strip_edges()
-		if text.is_empty():
-			continue
-		var id: int = ResourceUID.text_to_id(text)
-		if id == ResourceUID.INVALID_ID:
-			continue
-		if seen.has(id):
-			print_err("UID collision (%s): %s <-> %s" % [text, seen[id], path])
-		else:
-			seen[id] = path
-
-
-func _cleanup_unused_classes(dir_path: String = "res://schema", keep: Array[String] = []) -> void:
+func _cleanup_unused_classes(dir_path: String = "res://schema", keep: Array[String] = []) -> bool:
+	var removed := false
 	var existing: Array[String] = []
 	_collect_gd_files_recursive(dir_path, existing)
 	for full_path: String in existing:
 		if keep.has(full_path):
 			continue
 		print_log("Removing file: %s" % [full_path])
+		removed = true
 		DirAccess.remove_absolute(full_path)
 		if FileAccess.file_exists("%s.uid" % [full_path]):
 			DirAccess.remove_absolute("%s.uid" % [full_path])
+	return removed
 
 static func clear_logs():
 	if instance != null and is_instance_valid(instance.ui):

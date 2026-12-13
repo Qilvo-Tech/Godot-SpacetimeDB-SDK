@@ -89,35 +89,21 @@ func update_module_ui():
 
 
 func clear_logs():
-	_logs_label.text = ""
+	_logs_label.clear()
 
 func copy_selected_logs():
 	var selected_text = _logs_label.get_selected_text()
 	if selected_text:
 		DisplayServer.clipboard_set(selected_text)
 
+# Reassigning .text reparses the entire log for every generated file.
 func add_log(text: Variant) -> void:
-	match typeof(text):
-		TYPE_STRING:
-			_logs_label.text += "%s\n" % [text]
-		TYPE_ARRAY:
-			for i in text as Array:
-				_logs_label.text += str(i) + " "
-			_logs_label.text += "\n"
-		_:
-			_logs_label.text += "%s\n" % [str(text)]
+	var line := " ".join(text) if text is Array else str(text)
+	_logs_label.append_text(line + "\n")
 
 func add_err(text: Variant) -> void:
-	match typeof(text):
-		TYPE_STRING:
-			_logs_label.text += "[img]%s[/img] [color=#FF786B][b]ERROR:[/b] %s[/color]\n" % [ERROR_LOG_ICON, text]
-		TYPE_ARRAY:
-			_logs_label.text += "[img]%s[/img] [color=#FF786B][b]ERROR:[/b] " % [ERROR_LOG_ICON]
-			for i in text as Array:
-				_logs_label.text += str(i) + " "
-			_logs_label.text += "[/color]\n"
-		_:
-			_logs_label.text += "[img]%s[/img] [color=#FF786B][b]ERROR:[/b] %s[/color]\n" % [ERROR_LOG_ICON, str(text)]
+	var line := " ".join(text) if text is Array else str(text)
+	_logs_label.append_text("[img]%s[/img] [color=#FF786B][b]ERROR:[/b] %s[/color]\n" % [ERROR_LOG_ICON, line])
 
 func destroy() -> void:
 	_uri_input = null
