@@ -35,7 +35,9 @@ func _on_spacetimedb_connected(identity: PackedByteArray, _token: String) -> voi
 	var sub := SpacetimeDB.Main.subscribe(query_string)
 	sub.applied.connect(func() -> void:
 		print("User Subscription Applied")
+		print(error_string(DBImExporter.save_db_data(SpacetimeDB.Main._local_db, "user://db_data", "user")))
 		await get_tree().create_timer(3).timeout
+		print(error_string(DBImExporter.load_db_data(SpacetimeDB.Main._local_db, "user://db_data", "user")))
 		sub.unsubscribe()
 		)
 	sub.end.connect(func() -> void:
@@ -143,7 +145,7 @@ func _on_button_3_pressed() -> void:
 	procedure_call9.response.connect(procedure_response.bind(procedure_call9))
 	var procedure_call10 := SpacetimeDB.Main.procedures.procedure_test_no_return()
 	procedure_call10.response.connect(procedure_response.bind(procedure_call10))
-	var reducer_call1 := SpacetimeDB.Main.reducers.test_native_array_like_reducer(Vector2(10,10), Color.WHITE) #Vector3(10,10,10), Vector4(10,10,10,10), Color.GOLD)
+	var reducer_call1 := SpacetimeDB.Main.reducers.test_native_array_like_reducer(Vector2(10,10), Color.WHITE, "019f74f66ba270479e8a8dac87a0cf6f" ) #Vector3(10,10,10), Vector4(10,10,10,10), Color.GOLD)
 	reducer_call1.response.connect(func(update: ReducerResultMessage) -> void: print("Reducer reducer_call1 returned with %s" % update))
 	print("procedures tested") # Replace with function body.
 
