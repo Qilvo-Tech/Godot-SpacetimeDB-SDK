@@ -143,7 +143,7 @@ func connect_to_database(base_url: String, database_name: String, connection_id:
 		_websocket.handshake_headers = [auth_header]
 
 	_target_url = ws_url_base + query_params
-	_print_log("SpacetimeDBConnection: Attempting to connect to: " + _target_url)
+	_print_log("SpacetimeDBConnection: Attempting to connect to: " + ws_url_base)
 
 	_websocket.supported_protocols = [BSATN_PROTOCOL]
 

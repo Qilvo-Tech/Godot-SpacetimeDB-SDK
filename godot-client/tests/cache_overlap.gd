@@ -48,11 +48,21 @@ var _failures: int = 0
 func _initialize() -> void:
 	_run.call_deferred()
 
+func _install_transport() -> void:
+	_connection = OfflineConnection.new(_client.connection_options, "offline")
+	_connection._is_connected = true
+	_client._connection = _connection
+	_client.add_child(_connection)
+	_connection.set_process(false)
+	_connection.disconnected.connect(_client._on_transport_disconnected)
+	_connection.connection_error.connect(_client._on_transport_error)
+	_connection.message_received.connect(_client._on_websocket_message_received)
+
 func _run() -> void:
 	_client = OfflineClient.new()
 	_client.debug_mode = false
 	_client.use_threading = false
-	_client.schema_path = "res://probe_schema"
+	_client.schema_path = "res://tests/fixtures/vector3_schema"
 	_client.connection_options = SpacetimeDBConnectionOptions.new()
 	_client.connection_options.monitor_mode = false
 	root.add_child(_client)
@@ -61,12 +71,7 @@ func _run() -> void:
 	_writer = _client._serializer
 	_reader = _client._deserializer
 	_client._connection.free()
-	_connection = OfflineConnection.new(_client.connection_options, "offline")
-	_connection._is_connected = true
-	_client._connection = _connection
-	_client.add_child(_connection)
-	_connection.set_process(false)
-	_connection.disconnected.connect(_client._on_transport_disconnected)
+	_install_transport()
 	_client._begin_connection_generation()
 	_client._session_ready = true
 	_index = _ModuleTableUniqueIndex.new()
@@ -209,7 +214,7 @@ func _run() -> void:
 	late_transaction.query_sets = [_query_set_update(10, [_table("nearby", [second])])]
 	late.message = late_transaction
 	_client._result_queue.append(late)
-	_connection._is_connected = true
+	_install_transport()
 	_client._begin_connection_generation()
 	_trace.clear()
 	_client.connected.connect(func(_identity: PackedByteArray, _token: String) -> void:
@@ -260,6 +265,7 @@ func _run() -> void:
 	_snapshot(12, [first])
 	_client.disconnect_db(true)
 	_check("explicit true disconnect clears rows/counts/index immediately", _unique.is_empty() and not _db.has_active_query_sets())
+	_install_transport()
 	await _malformed_packet_cases(first, second)
 
 	var result: Dictionary = {"passed": _failures == 0, "failed": _failures, "checks": _checks,

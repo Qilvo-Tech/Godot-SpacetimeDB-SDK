@@ -205,7 +205,7 @@ func _on_token_received(received_token: String):
 	print_log("SpacetimeDBClient: Token acquired.")
 	_token_request_attempts = 0
 	self._token = received_token
-	if save_token:
+	if save_token and connection_options.save_token:
 		_save_token(received_token)
 	var conn_id = _generate_connection_id()
 	# Pass token to components that need it
@@ -506,6 +506,8 @@ func _handle_parsed_message(message_resource: Resource):
 			current_subscriptions.erase(message.query_id.id)
 			_pending_subscriptions.erase(message.query_id.id)
 			if subscription != null:
+				subscription.error = FAILED
+				subscription.error_message = message.error_message
 				subscription._ended = true
 				subscription.end.emit()
 				subscription.queue_free()
@@ -569,6 +571,7 @@ func _handle_parsed_message(message_resource: Resource):
 		_pending_procedure_call.erase(request_id)
 		if not procedure_call:
 			printerr("SpacetimeDBClient: Pending procedure call for request_id %s not found"% request_id)
+			return
 		procedure_call.on_response(message_resource)
 		procedure_call_response.emit(message_resource)
 	else:
@@ -698,7 +701,7 @@ func subscribe(queries: PackedStringArray) -> SpacetimeDBSubscription:
 	var query_id := _next_query_id
 	_next_query_id += 1
 	# 2. Create the correct payload Resource
-	var payload_data := SubscribeMessage.new(_next_request_id, query_id, queries)
+	var payload_data := SubscribeMessage.new(request_id, query_id, queries)
 
 	# 3. Serialize the complete ClientMessage using the universal function
 	var message_bytes := _serializer.serialize_client_message(
@@ -786,14 +789,14 @@ func one_off_query(query: String, callback: Callable = func(ctx: OneOffQueryResp
 		SpacetimeDBClientMessage.ONEOFF_QUERY,
 		payload_data
 	)
-	if _connection and _connection._websocket:
-		var err := _connection.send_bytes(message_bytes)
-		if err != OK:
-			printerr("SpacetimeDBClient: Error sending One-off query BSATN message: %s" % error_string(err))
-		else:
-			var pending: SpacetimeDBPendingOneOffQuery = SpacetimeDBPendingOneOffQuery.new(request_id,callback, save)
-			_pending_one_off_query_callbacks.set(request_id, pending)
-			print_log("SpacetimeDBClient: One-off query request sent successfully (BSATN), Query: %s" % query)
+	if not _connection or not _connection._websocket:
+		return ERR_CONNECTION_ERROR
+	var err := _connection.send_bytes(message_bytes)
+	if err != OK:
+		printerr("SpacetimeDBClient: Error sending One-off query BSATN message: %s" % error_string(err))
+		return err
+	_pending_one_off_query_callbacks[request_id] = SpacetimeDBPendingOneOffQuery.new(request_id, callback, save)
+	print_log("SpacetimeDBClient: One-off query request sent successfully (BSATN), Query: %s" % query)
 
 	return OK
 

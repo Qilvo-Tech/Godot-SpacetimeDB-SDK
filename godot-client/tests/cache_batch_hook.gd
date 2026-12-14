@@ -37,7 +37,7 @@ func _initialize() -> void:
 func _run() -> void:
 	_client = OfflineClient.new()
 	_client.debug_mode = false
-	_client.schema_path = "res://probe_schema"
+	_client.schema_path = "res://tests/fixtures/vector3_schema"
 	_client.connection_options = SpacetimeDBConnectionOptions.new()
 	_client.connection_options.monitor_mode = false
 	root.add_child(_client)

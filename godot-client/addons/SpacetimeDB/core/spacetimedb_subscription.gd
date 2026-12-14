@@ -3,6 +3,7 @@ class_name SpacetimeDBSubscription extends Node
 var query_id: int = -1
 var queries: PackedStringArray
 var error: Error = OK
+var error_message: String = ""
 
 signal applied
 signal end
@@ -42,6 +43,8 @@ static func create(
 		subscription._ended = true
 
 		subscription._ended_or_timeout.emit(false)
+		if subscription.error != OK:
+			subscription._applied_or_timeout.emit(false)
 	)
 	return subscription
 
@@ -55,14 +58,14 @@ func wait_for_applied(timeout_sec: float = 5) -> Error:
 	if _active:
 		return OK
 	if _ended:
-		return ERR_DOES_NOT_EXIST
+		return error if error != OK else ERR_DOES_NOT_EXIST
 
 	get_tree().create_timer(timeout_sec).timeout.connect(_on_applied_timeout)
 
 	var is_timeout: bool = await _applied_or_timeout
 	if is_timeout:
 		return ERR_TIMEOUT
-	return OK
+	return error
 
 func wait_for_end(timeout_sec: float = 5) -> Error:
 	if _ended:
