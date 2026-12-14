@@ -200,6 +200,9 @@ func _on_generate_schema() -> Dictionary:
 	var codegen := SpacetimeCodegen.new(BINDINGS_SCHEMA_PATH)
 	codegen._plugin_config = plugin_config
 	var generated_files: Array[String] = codegen.generate_bindings()
+	if generated_files.is_empty():
+		errors.append("Binding generation failed. Skipping stale file cleanup.")
+		return {"success": false, "errors": errors, "generated_files": generated_files}
 
 	var removed := _cleanup_unused_classes(BINDINGS_SCHEMA_PATH, generated_files)
 

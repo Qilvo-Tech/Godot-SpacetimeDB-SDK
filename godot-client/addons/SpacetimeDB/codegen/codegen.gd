@@ -12,7 +12,7 @@ var _schema_path: String
 
 
 func _init(p_schema_path: String) -> void:
-	_schema_path = p_schema_path
+	_schema_path = p_schema_path.simplify_path().trim_suffix("/")
 
 
 func _ensure_dir(path: String) -> void:
@@ -20,16 +20,18 @@ func _ensure_dir(path: String) -> void:
 		DirAccess.make_dir_recursive_absolute(path)
 
 
-func _write_text(path: String, body: String) -> void:
+func _write_text(path: String, body: String) -> bool:
 	# Replacing identical scripts and sidecars invalidates the editor's import cache.
 	if FileAccess.file_exists(path) and FileAccess.get_file_as_bytes(path) == body.to_utf8_buffer():
-		return
+		return true
 	var handle := FileAccess.open(path, FileAccess.WRITE)
-	if handle:
-		handle.store_string(body)
-		handle.close()
-		if path.ends_with(".gd") or path.ends_with(".gd.uid"):
-			bindings_changed = true
+	if not handle or not handle.store_string(body):
+		SpacetimePlugin.print_err("Could not write %s" % path)
+		return false
+	handle.close()
+	if path.ends_with(".gd") or path.ends_with(".gd.uid"):
+		bindings_changed = true
+	return true
 
 
 func _gd_type(schema: SpacetimeParsedSchema, raw_name: String, member_def: Dictionary = {}) -> String:
@@ -66,30 +68,42 @@ func _param_bsatn_literal(raw_type: String) -> String:
 
 func generate_bindings() -> Array[String]:
 	bindings_changed = false
-	var generated_files: Array[String] = []
-
+	var scripts: Dictionary[String, String] = {}
 	var sorted_module_names: Array[String] = _plugin_config.module_configs.keys()
 	sorted_module_names.sort()
+	for module_name in sorted_module_names:
+		if not _generate_module_bindings(module_name, scripts):
+			return []
 
-	for module_name: String in sorted_module_names:
-		generated_files.append_array(_generate_module_bindings(module_name))
+	scripts[_schema_path.path_join(SpacetimePlugin.AUTOLOAD_FILE_NAME)] = _generate_autoload_gdscript(sorted_module_names)
+	return _write_bindings(scripts)
 
-	var autoload_content := _generate_autoload_gdscript(sorted_module_names)
-	var autoload_output_file_path := "%s/%s" % [
-		_schema_path,
-		SpacetimePlugin.AUTOLOAD_FILE_NAME,
-	]
-	_write_text(autoload_output_file_path, autoload_content)
-	generated_files.append(autoload_output_file_path)
 
-	for generated_file in generated_files:
-		_write_deterministic_uid(generated_file)
+func _write_bindings(scripts: Dictionary[String, String]) -> Array[String]:
+	# Check the entire batch before replacing any working scripts or sidecars.
+	var owners: Dictionary[int, String] = {}
+	for path in scripts:
+		var id := _stable_uid_id(path)
+		var owner: String = owners.get(id, "")
+		if owner.is_empty() and ResourceUID.has_id(id):
+			owner = ResourceUID.get_id_path(id)
+			if not FileAccess.file_exists(owner):
+				owner = ""
+		if not owner.is_empty() and owner != path:
+			SpacetimePlugin.print_err("UID collision (%s): %s <-> %s" % [ResourceUID.id_to_text(id), owner, path])
+			return []
+		owners[id] = path
 
-	SpacetimePlugin.print_log("Generated files:")
-	for generated_file in generated_files:
-		SpacetimePlugin.print_log(generated_file)
-
-	return generated_files
+	for id in owners:
+		var path := owners[id]
+		if not _write_text(path, scripts[path]) or not _write_text(path + ".uid", ResourceUID.id_to_text(id)):
+			return []
+		if not ResourceUID.has_id(id):
+			ResourceUID.add_id(id, path)
+		elif ResourceUID.get_id_path(id) != path:
+			ResourceUID.set_id(id, path)
+		SpacetimePlugin.print_log(path)
+	return scripts.keys()
 
 
 ## Derive a stable ResourceUID id from the script's res:// path via FNV-1a 64-bit.
@@ -104,25 +118,7 @@ func _stable_uid_id(res_path: String) -> int:
 	return hash & 0x7FFFFFFFFFFFFFFF
 
 
-## Write a `<path>.uid` sidecar with the deterministic id and sync the editor's
-## in-memory uid cache so a live regen doesn't re-mint a random uid.
-func _write_deterministic_uid(gd_path: String) -> void:
-	var id: int = _stable_uid_id(gd_path)
-	# Check the registered owner before changing it. Walking res:// also
-	# sees ignored projects and caches whose UIDs don't belong to this editor.
-	if ResourceUID.has_id(id):
-		var owner_path := ResourceUID.get_id_path(id)
-		if owner_path != gd_path and FileAccess.file_exists(owner_path):
-			SpacetimePlugin.print_err("UID collision (%s): %s <-> %s" % [ResourceUID.id_to_text(id), owner_path, gd_path])
-			return
-		if owner_path != gd_path:
-			ResourceUID.set_id(id, gd_path)
-	else:
-		ResourceUID.add_id(id, gd_path)
-	_write_text("%s.uid" % gd_path, ResourceUID.id_to_text(id))
-
-
-func _generate_module_bindings(module_name: String) -> Array[String]:
+func _generate_module_bindings(module_name: String, scripts: Dictionary[String, String]) -> bool:
 	var debug_dir_path := "%s/%s" % [SpacetimePlugin.BINDINGS_PATH, "codegen_debug"]
 	_ensure_dir(debug_dir_path)
 
@@ -134,6 +130,10 @@ func _generate_module_bindings(module_name: String) -> Array[String]:
 	var parsed_json = JSON.parse_string(
 		_plugin_config.module_configs[module_name].unparsed_module_schema
 	)
+
+	if parsed_json is not Dictionary:
+		SpacetimePlugin.print_err("Invalid JSON schema for module: %s" % module_name)
+		return false
 
 	_write_text(
 		"%s/unparsed_schema_%s.json" % [debug_dir_path, module_name],
@@ -149,7 +149,7 @@ func _generate_module_bindings(module_name: String) -> Array[String]:
 			"Schema parsing failed for module: %s. Aborting codegen for this module."
 			% module_name
 		)
-		return []
+		return false
 
 	_write_text(
 		"%s/schema_%s.json" % [debug_dir_path, module_name],
@@ -160,14 +160,15 @@ func _generate_module_bindings(module_name: String) -> Array[String]:
 		_ensure_dir("%s/%s" % [_schema_path, folder_name])
 
 	SpacetimePlugin.print_log("schema files saved")
-	return _generate_gdscript_from_schema(module_name, parsed_schema)
+	_generate_gdscript_from_schema(module_name, parsed_schema, scripts)
+	return true
 
 
 func _generate_gdscript_from_schema(
 	module_name: String,
-	schema: SpacetimeParsedSchema
-) -> Array[String]:
-	var generated_files: Array[String] = []
+	schema: SpacetimeParsedSchema,
+	scripts: Dictionary[String, String]
+) -> void:
 
 	for type_def in schema.types:
 		if SpacetimeSchemaParser.GDNATIVE_ARRAYLIKE_TYPES.has(type_def.get("name")):
@@ -198,8 +199,7 @@ func _generate_gdscript_from_schema(
 		_ensure_dir(folder_path)
 
 		var output_file_path := "%s/%s" % [folder_path, output_file_name]
-		_write_text(output_file_path, content)
-		generated_files.append(output_file_path)
+		scripts[output_file_path] = content
 
 	for table_def in schema.tables:
 		var table_name = table_def.get("name", null)
@@ -223,8 +223,7 @@ func _generate_gdscript_from_schema(
 			_ensure_dir(index_folder)
 
 			var index_path := "%s/%s" % [index_folder, index_file_name]
-			_write_text(index_path, index_content)
-			generated_files.append(index_path)
+			scripts[index_path] = index_content
 
 		var table_content := _generate_table_gdscript(schema, table_def)
 		var table_file_name := "%s_table.gd" % [
@@ -234,40 +233,32 @@ func _generate_gdscript_from_schema(
 		_ensure_dir(table_folder)
 
 		var table_path := "%s/%s" % [table_folder, table_file_name]
-		_write_text(table_path, table_content)
-		generated_files.append(table_path)
+		scripts[table_path] = table_content
 
 	var module_client_content := _generate_module_client_gdscript(module_name, schema)
 	var module_client_file_name := "module_%s_client.gd" % schema.module.to_snake_case()
 	var module_client_path := "%s/%s" % [_schema_path, module_client_file_name]
-	_write_text(module_client_path, module_client_content)
-	generated_files.append(module_client_path)
+	scripts[module_client_path] = module_client_content
 
 	var db_content := _generate_db_gdscript(module_name, schema)
 	var db_file_name := "module_%s_db.gd" % schema.module.to_snake_case()
 	var db_path := "%s/%s" % [_schema_path, db_file_name]
-	_write_text(db_path, db_content)
-	generated_files.append(db_path)
+	scripts[db_path] = db_content
 
 	var reducers_content := _generate_reducers_gdscript(module_name, schema)
 	var reducers_file_name := "module_%s_reducers.gd" % schema.module.to_snake_case()
 	var reducers_path := "%s/%s" % [_schema_path, reducers_file_name]
-	_write_text(reducers_path, reducers_content)
-	generated_files.append(reducers_path)
+	scripts[reducers_path] = reducers_content
 
 	var procedures_content := _generate_procedures_gdscript(module_name, schema)
 	var procedures_file_name := "module_%s_procedures.gd" % schema.module.to_snake_case()
 	var procedures_path := "%s/%s" % [_schema_path, procedures_file_name]
-	_write_text(procedures_path, procedures_content)
-	generated_files.append(procedures_path)
+	scripts[procedures_path] = procedures_content
 
 	var types_content := _generate_types_gdscript(module_name, schema)
 	var types_file_name := "module_%s_types.gd" % schema.module.to_snake_case()
 	var types_path := "%s/%s" % [_schema_path, types_file_name]
-	_write_text(types_path, types_content)
-	generated_files.append(types_path)
-
-	return generated_files
+	scripts[types_path] = types_content
 
 
 func _generate_table_unique_index_gdscript(
