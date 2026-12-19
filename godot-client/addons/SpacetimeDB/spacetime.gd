@@ -207,20 +207,25 @@ func _on_generate_schema() -> Dictionary:
 		print_log("Removing legacy data directory: %s" % LEGACY_DATA_PATH)
 		DirAccess.remove_absolute(LEGACY_DATA_PATH)
 
-	var setting_name := "autoload/" + AUTOLOAD_NAME
-	if ProjectSettings.has_setting(setting_name):
-		var current_autoload: String = ProjectSettings.get_setting(setting_name)
-		if current_autoload != "*%s" % AUTOLOAD_PATH:
-			print_log("Removing old autoload path: %s" % current_autoload)
-			ProjectSettings.set_setting(setting_name, null)
-
-	if not ProjectSettings.has_setting(setting_name):
-		add_autoload_singleton(AUTOLOAD_NAME, AUTOLOAD_PATH)
+	_ensure_autoload()
 	if codegen.bindings_changed or removed:
 		# The previous scan thread may still need to be joined this frame.
 		filesystem.scan.call_deferred()
 	print_log("Code generation complete!")
 	return {"success": true, "errors": errors, "generated_files": generated_files}
+
+
+func _ensure_autoload() -> void:
+	# The generated bindings need this singleton even when the editor plugin is
+	# disabled. Update old paths in place so dependent autoloads still start after it.
+	var setting_name := "autoload/" + AUTOLOAD_NAME
+	if not ProjectSettings.has_setting(setting_name):
+		add_autoload_singleton(AUTOLOAD_NAME, AUTOLOAD_PATH)
+	elif ProjectSettings.get_setting(setting_name) != "*" + AUTOLOAD_PATH:
+		ProjectSettings.set_setting(setting_name, "*" + AUTOLOAD_PATH)
+		var error := ProjectSettings.save()
+		if error != OK:
+			push_error("Failed to save SpacetimeDB autoload path: ", error_string(error))
 
 
 ## Walks `dir_path` recursively and appends every `.gd` file path to `out`.
@@ -274,9 +279,6 @@ func _exit_tree():
 	dock = null
 	http_request.queue_free()
 	http_request = null
-
-	if ProjectSettings.has_setting("autoload/" + AUTOLOAD_NAME):
-		remove_autoload_singleton(AUTOLOAD_NAME)
 
 	if Engine.get_meta(ENGINE_META_KEY, null) == self:
 		Engine.remove_meta(ENGINE_META_KEY)
