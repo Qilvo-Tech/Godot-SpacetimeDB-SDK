@@ -48,6 +48,11 @@ var _local_db: LocalDatabase
 var _rest_api: SpacetimeDBRestAPI # Optional, for token/REST calls
 
 # --- State ---
+# Per logical client, never shared through options or persisted with credentials.
+var _session_id: String = ""
+const MAX_BUSY_RETRIES := 8
+const BUSY_RETRY_SECONDS := 0.25
+var _busy_retries := 0
 var _connection_id: PackedByteArray
 var _identity: PackedByteArray
 var _token: String
@@ -145,8 +150,9 @@ func initialize_and_connect():
 	print_log("SpacetimeDBClient: Initialization complete.")
 	self.database_initialized.emit()
 
-	# 7. Get Token and Connect
-	_load_token_or_request()
+	# A caller can cancel while we wait for the frame or inside database_initialized.
+	if _connection != null and is_inside_tree():
+		_load_token_or_request()
 
 
 func _create_rest_api() -> void:
@@ -160,6 +166,7 @@ func _create_rest_api() -> void:
 func _create_connection() -> void:
 	_connection = SpacetimeDBConnection.new(connection_options, database_name)
 	_connection.disconnected.connect(_on_transport_disconnected)
+	_connection.session_busy.connect(_on_session_busy)
 	_connection.connection_error.connect(_on_transport_error)
 	_connection.message_received.connect(_on_websocket_message_received)
 	_connection.name = "Connection"
@@ -193,13 +200,27 @@ func _load_token_or_request():
 		printerr("SpacetimeDBClient: No token available and auto_request_token is false.")
 		emit_signal("connection_error", -1, "Authentication token unavailable")
 
-func _generate_connection_id() -> String:
-	var random_bytes := PackedByteArray()
-	random_bytes.resize(16)
-	var rng := RandomNumberGenerator.new()
-	for i in 16:
-		random_bytes[i] = rng.randi_range(0, 255)
-	return random_bytes.hex_encode() # Return as hex string
+func _open_socket() -> void:
+	if _session_id.is_empty():
+		_session_id = Crypto.new().generate_random_bytes(16).hex_encode()
+	var connection_id := Crypto.new().generate_random_bytes(16).hex_encode()
+	_begin_connection_generation()
+	_connection.connect_to_database(base_url, database_name, connection_id, connection_options.confirmed_reads, _session_id)
+
+
+func _on_session_busy() -> void:
+	# The host is retiring the previous socket. Give its disconnect reducer
+	# time to finish without starting a second application recovery loop.
+	if _session_ready or _busy_retries >= MAX_BUSY_RETRIES:
+		_on_transport_disconnected()
+		return
+	_invalidate_delivery()
+	var generation := _connection_generation
+	_busy_retries += 1
+	await get_tree().create_timer(BUSY_RETRY_SECONDS, true, false, true).timeout
+	if generation == _connection_generation and is_inside_tree() and _connection != null:
+		_open_socket()
+
 
 func _on_token_received(received_token: String):
 	print_log("SpacetimeDBClient: Token acquired.")
@@ -207,14 +228,12 @@ func _on_token_received(received_token: String):
 	self._token = received_token
 	if save_token:
 		_save_token(received_token)
-	var conn_id = _generate_connection_id()
+	_busy_retries = 0
 	# Pass token to components that need it
 	_connection.set_token(self._token)
 	_rest_api.set_token(self._token) # REST API might also need it
 
-	_begin_connection_generation()
-	# Now attempt to connect WebSocket
-	_connection.connect_to_database(base_url, database_name, conn_id, connection_options.confirmed_reads)
+	_open_socket()
 
 func _on_token_request_failed(error_code: int, _response_body: String) -> void:
 	var rest_api: SpacetimeDBRestAPI = _rest_api
@@ -279,6 +298,9 @@ func _reset_connection_cache() -> void:
 	current_subscriptions.clear()
 	_pending_subscriptions.clear()
 	_pending_one_off_query_callbacks.clear()
+	# A call can have committed even if the response was lost. Never replay it.
+	_pending_reducer_call.clear()
+	_pending_procedure_call.clear()
 	_local_db.retire_all_query_sets()
 	_local_db.retire_saved_rows()
 
@@ -449,6 +471,7 @@ func _handle_parsed_message(message_resource: Resource):
 		_reset_connection_cache()
 		if generation != _connection_generation:
 			return
+		_busy_retries = 0
 		_session_ready = true
 		print_log("SpacetimeDBClient: Received Identity Token Message.")
 		_identity = identity_token.identity
@@ -590,11 +613,11 @@ func connect_db(host_url: String, database_name: String, options: SpacetimeDBCon
 	if not options:
 		options = SpacetimeDBConnectionOptions.new()
 	var host_changed: bool = self.base_url != host_url.trim_suffix("/")
-	if host_changed and _is_initialized:
+	if (host_changed or self.database_name != database_name.to_lower()) and _is_initialized:
 		disconnect_db(true)
-		# Anonymous credentials belong to their issuing host. Explicit OIDC
-		# credentials below may be portable; an empty token must load this host's cache.
-		_token = ""
+		# Anonymous credentials belong to their issuing host.
+		if host_changed:
+			_token = ""
 	connection_options = options
 	self.base_url = host_url.trim_suffix("/")
 	self.database_name = database_name.to_lower()
@@ -625,7 +648,7 @@ func connect_db(host_url: String, database_name: String, options: SpacetimeDBCon
 			_create_rest_api()
 		if _connection == null:
 			_create_connection()
-		if _connection.is_connected_db():
+		if _connection.is_connected_db() or _connection._connection_requested:
 			return
 		# Already initialized, just need token and connect
 		_load_token_or_request()
@@ -643,6 +666,7 @@ func reconnect_db(clear_db: bool = false):
 	connect_db(base_url, database_name, connection_options)
 
 func disconnect_db(clear_db: bool = false):
+	_session_id = ""
 	_invalidate_delivery()
 	if clear_db and _local_db != null:
 		_reset_connection_cache()
@@ -651,6 +675,7 @@ func disconnect_db(clear_db: bool = false):
 	if _connection != null:
 		was_active = _connection.is_connected_db() or _connection._connection_requested
 		_connection.disconnected.disconnect(_on_transport_disconnected)
+		_connection.session_busy.disconnect(_on_session_busy)
 		_connection.connection_error.disconnect(_on_transport_error)
 		_connection.message_received.disconnect(_on_websocket_message_received)
 		_connection.disconnect_from_server()

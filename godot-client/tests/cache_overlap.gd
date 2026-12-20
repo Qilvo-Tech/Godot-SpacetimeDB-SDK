@@ -48,11 +48,22 @@ var _failures: int = 0
 func _initialize() -> void:
 	_run.call_deferred()
 
+func _attach_transport() -> void:
+	_connection = OfflineConnection.new(_client.connection_options, "offline")
+	_connection._is_connected = true
+	_client._connection = _connection
+	_client.add_child(_connection)
+	_connection.set_process(false)
+	_connection.disconnected.connect(_client._on_transport_disconnected)
+	_connection.session_busy.connect(_client._on_session_busy)
+	_connection.connection_error.connect(_client._on_transport_error)
+	_connection.message_received.connect(_client._on_websocket_message_received)
+
 func _run() -> void:
 	_client = OfflineClient.new()
 	_client.debug_mode = false
 	_client.use_threading = false
-	_client.schema_path = "res://probe_schema"
+	_client.schema_path = "res://tests/fixtures/vector3_schema"
 	_client.connection_options = SpacetimeDBConnectionOptions.new()
 	_client.connection_options.monitor_mode = false
 	root.add_child(_client)
@@ -61,12 +72,7 @@ func _run() -> void:
 	_writer = _client._serializer
 	_reader = _client._deserializer
 	_client._connection.free()
-	_connection = OfflineConnection.new(_client.connection_options, "offline")
-	_connection._is_connected = true
-	_client._connection = _connection
-	_client.add_child(_connection)
-	_connection.set_process(false)
-	_connection.disconnected.connect(_client._on_transport_disconnected)
+	_attach_transport()
 	_client._begin_connection_generation()
 	_client._session_ready = true
 	_index = _ModuleTableUniqueIndex.new()
@@ -84,6 +90,7 @@ func _run() -> void:
 	_client.transaction_update_received.connect(func(_message: TransactionUpdateMessage) -> void:
 		_trace.append("transaction"))
 
+	_check_appended_columns()
 	var first: PackedByteArray = _row_bytes(1, 1.0)
 	var second: PackedByteArray = _row_bytes(1, 2.0)
 	_snapshot(1, [first, first])
@@ -202,6 +209,7 @@ func _run() -> void:
 	var old_handle: SpacetimeDBSubscription = _client.current_subscriptions[9]
 	var old_generation: int = _client._connection_generation
 	_client.disconnect_db(false)
+	_attach_transport()
 	_check("false disconnect retains offline rows and indexes", _db.get_row_by_pk("nearby", 1) != null and _unique.has(1))
 	var late: SpacetimeDBClient.ParsedDelivery = SpacetimeDBClient.ParsedDelivery.new()
 	late.generation = old_generation
@@ -260,6 +268,7 @@ func _run() -> void:
 	_snapshot(12, [first])
 	_client.disconnect_db(true)
 	_check("explicit true disconnect clears rows/counts/index immediately", _unique.is_empty() and not _db.has_active_query_sets())
+	_attach_transport()
 	await _malformed_packet_cases(first, second)
 
 	var result: Dictionary = {"passed": _failures == 0, "failed": _failures, "checks": _checks,
@@ -352,6 +361,35 @@ func _malformed_packet_cases(first: PackedByteArray, second: PackedByteArray) ->
 		and failures == [ERR_PARSE_ERROR, ERR_PARSE_ERROR, ERR_PARSE_ERROR]
 		and not _client._session_ready and not _client._accepting_packets and not _connection._is_connected)
 	_client.disconnect_db(true)
+
+func _check_appended_columns() -> void:
+	# Two v3 messages per frame, with an extra field unknown to the old bindings.
+	var packet := PackedByteArray()
+	for variable in [false, true]:
+		var data := _row_bytes(10, 1.0) + PackedByteArray([99]) + _row_bytes(11, 2.0) + PackedByteArray([98])
+		_writer._reset_buffer()
+		_writer.write_u8(SpacetimeDBServerMessage.SUBSCRIBE_APPLIED)
+		_writer.write_u32_le(42)
+		_writer.write_u32_le(42)
+		_writer.write_u32_le(1)
+		_writer.write_string_with_u32_len("nearby")
+		_writer.write_u8(1 if variable else 0)
+		if variable:
+			_writer.write_u32_le(2)
+			_writer.write_u64_le(0)
+			_writer.write_u64_le(ROW_SIZE + 1)
+		else:
+			_writer.write_u16_le(ROW_SIZE + 1)
+		if variable:
+			data.append(97)
+		_writer.write_u32_le(data.size())
+		_writer.write_bytes(data)
+		packet.append_array(_writer._spb.data_array)
+	var decoded := _client._parse_packet_and_get_resource(packet, _client._connection_generation)
+	_check("coalesced v3 frame retains both snapshots", decoded.size() == 2)
+	for message: SubscribeAppliedMessage in decoded:
+		var rows := message.tables[0].inserts
+		_check("row boundaries skip appended fields", rows.size() == 2 and rows[0].id == 10 and rows[1].id == 11)
 
 func _snapshot_packet(scope: int, rows: Array[PackedByteArray]) -> PackedByteArray:
 	_writer._reset_buffer()

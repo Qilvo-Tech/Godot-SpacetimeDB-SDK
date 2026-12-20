@@ -9,6 +9,7 @@ var _connection_requested: bool = false
 var _debug_mode: bool = false
 var version: String = "v1"
 # Protocol constants
+const SESSION_BUSY_CLOSE_CODE := 4000
 const BSATN_PROTOCOL = "v3.bsatn.spacetimedb"
 
 enum CompressionPreference { NONE = 0, BROTLI = 1, GZIP = 2 }
@@ -26,6 +27,7 @@ var _second_messages_received := 0
 
 signal connected
 signal disconnected
+signal session_busy
 signal connection_error(code: int, reason: String)
 signal message_received(data: PackedByteArray)
 signal total_messages(sent: int, received: int)
@@ -102,7 +104,7 @@ func send_bytes(bytes: PackedByteArray) -> Error:
 		total_bytes.emit(_total_bytes_send, _total_bytes_received)
 	return err
 
-func connect_to_database(base_url: String, database_name: String, connection_id: String, confirmed_reads:bool): # Added connection_id
+func connect_to_database(base_url: String, database_name: String, connection_id: String, confirmed_reads: bool, session_id: String):
 	if _is_connected or _connection_requested:
 		_print_log("SpacetimeDBConnection: Already connected or connecting.")
 		return
@@ -121,7 +123,7 @@ func connect_to_database(base_url: String, database_name: String, connection_id:
 
 	# --- Add Query Parameters ---
 	# Start with connection_id
-	var query_params := "?connection_id=" + connection_id
+	var query_params := "?connection_id=" + connection_id + "&session_id=" + session_id
 	# Add compression preference
 	# Convert enum value to string for the URL parameter
 	var compression_str : String
@@ -143,7 +145,7 @@ func connect_to_database(base_url: String, database_name: String, connection_id:
 		_websocket.handshake_headers = [auth_header]
 
 	_target_url = ws_url_base + query_params
-	_print_log("SpacetimeDBConnection: Attempting to connect to: " + _target_url)
+	_print_log("SpacetimeDBConnection: Attempting to connect to: " + ws_url_base)
 
 	_websocket.supported_protocols = [BSATN_PROTOCOL]
 
@@ -207,18 +209,22 @@ func _process(delta: float) -> void:
 		WebSocketPeer.STATE_CLOSED:
 			var code := _websocket.get_close_code()
 			var reason := _websocket.get_close_reason()
-			if _is_connected or _connection_requested: # Only report if we were connected or trying
-				if code == -1: # Abnormal closure
-					printerr("SpacetimeDBConnection: connection_error ", code, " Abnormal closure with reason:")
-					emit_signal("connection_error", code, "Abnormal closure")
-					emit_signal("disconnected")
-				else:
-					_print_log("SpacetimeDBConnection: Connection closed (Code: %d, Reason: %s)" % [code, reason])
-					emit_signal("disconnected") # Normal closure signal
+			var was_active := _is_connected or _connection_requested
+			# Handlers may immediately start another connection.
 			_is_connected = false
 			_connection_requested = false
 			get_tree().auto_accept_quit = true
-			set_process(false) # Stop polling
+			set_process(false)
+			if not was_active:
+				return
+			if code == SESSION_BUSY_CLOSE_CODE:
+				session_busy.emit()
+				return
+			if code == -1:
+				connection_error.emit(code, "Abnormal closure")
+			else:
+				_print_log("SpacetimeDBConnection: Connection closed (Code: %d, Reason: %s)" % [code, reason])
+			disconnected.emit()
 
 
 func _handle_game_closing():
