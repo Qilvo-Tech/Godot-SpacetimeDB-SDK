@@ -25,6 +25,11 @@ func _run() -> void:
 	root.add_child(client)
 	client.disconnected.connect(func() -> void: _disconnects += 1)
 	await client.initialize_and_connect()
+	# The WebSocket may be open for one frame before the server closes it as busy.
+	client._connection._is_connected = true
+	_check(client.call_reducer("test").error == ERR_CONNECTION_ERROR, "no reducer on unaccepted socket")
+	_check(client.call_procedure("test").error == ERR_CONNECTION_ERROR, "no procedure on unaccepted socket")
+	client._connection._is_connected = false
 	client._connection.session_busy.emit()
 	await create_timer(0.35).timeout
 	_check(client.opens == 2 and _disconnects == 0, "busy retries internally")

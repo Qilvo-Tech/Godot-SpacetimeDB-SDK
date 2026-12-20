@@ -814,7 +814,7 @@ func one_off_query(query: String, callback: Callable = func(ctx: OneOffQueryResp
 	return OK
 
 func call_reducer(reducer_name: String, args: Array = [], types: Array = []) -> SpacetimeDBReducerCall:
-	if not is_connected_db():
+	if not is_connected_db() or not _session_ready:
 		printerr("SpacetimeDBClient: Cannot call reducer, not connected.")
 		return SpacetimeDBReducerCall.fail(ERR_CONNECTION_ERROR)
 
@@ -854,7 +854,7 @@ func call_reducer(reducer_name: String, args: Array = [], types: Array = []) -> 
 	return SpacetimeDBReducerCall.fail(ERR_CONNECTION_ERROR)
 
 func call_procedure(procedure_name: String, args: Array = [], types: Array = [], return_type: StringName = &"") -> SpacetimeDBProcedureCall:
-	if not is_connected_db():
+	if not is_connected_db() or not _session_ready:
 		printerr("SpacetimeDBClient: Cannot call procedure, not connected.")
 		return SpacetimeDBProcedureCall.fail(ERR_CONNECTION_ERROR)
 
