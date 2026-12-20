@@ -10,6 +10,9 @@ var threading: bool = true
 var one_time_token: bool = true
 ## Save the token to the user:// folder
 var save_token: bool = true
+## Stable server name for a trusted proxy whose local URL can change.
+## Only the session ID follows this name. Supply fresh credentials on URL changes.
+var session_host: String = ""
 ## Overwrite the used token
 var token: String = ""
 ## Tells the server to wait for Persistance. Adds around 20ms to 50ms server latency.

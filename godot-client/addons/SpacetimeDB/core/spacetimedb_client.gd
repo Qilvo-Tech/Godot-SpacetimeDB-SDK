@@ -28,6 +28,7 @@ class ParsedDelivery extends RefCounted:
 var _connection_generation: int = 0
 var _accepting_packets: bool = false
 var _session_ready: bool = false
+var _connecting := false
 
 var deserializer_worker: Thread
 var _packet_queue: Array[ReceivedPacket] = []
@@ -50,6 +51,7 @@ var _rest_api: SpacetimeDBRestAPI # Optional, for token/REST calls
 # --- State ---
 # Per logical client, never shared through options or persisted with credentials.
 var _session_id: String = ""
+var _session_host := ""
 const MAX_BUSY_RETRIES := 8
 const BUSY_RETRY_SECONDS := 0.25
 var _busy_retries := 0
@@ -144,14 +146,16 @@ func initialize_and_connect():
 	# 5. Initialize Connection Handler
 	_create_connection()
 
-	# 6. wait a frame to make sure everything is ready.
-	await get_tree().process_frame
+	# A second connect in the same frame must reuse the database and listeners.
 	_is_initialized = true
+	_connecting = true
+	var generation := _connection_generation
+	await get_tree().process_frame
 	print_log("SpacetimeDBClient: Initialization complete.")
 	self.database_initialized.emit()
 
 	# A caller can cancel while we wait for the frame or inside database_initialized.
-	if _connection != null and is_inside_tree():
+	if generation == _connection_generation and is_inside_tree():
 		_load_token_or_request()
 
 
@@ -198,7 +202,7 @@ func _load_token_or_request():
 		_rest_api.request_new_token()
 	else:
 		printerr("SpacetimeDBClient: No token available and auto_request_token is false.")
-		emit_signal("connection_error", -1, "Authentication token unavailable")
+		_on_transport_error(-1, "Authentication token unavailable")
 
 func _open_socket() -> void:
 	if _session_id.is_empty():
@@ -254,7 +258,7 @@ func _on_token_request_failed(error_code: int, _response_body: String) -> void:
 		return
 	printerr("SpacetimeDBClient: Failed to acquire token after %d attempts. Cannot connect." % _token_request_attempts)
 	_token_request_attempts = 0
-	emit_signal("connection_error", error_code, "Failed to acquire authentication token")
+	_on_transport_error(error_code, "Failed to acquire authentication token")
 
 func _save_token(token_to_save: String):
 	var file := FileAccess.open(token_save_path, FileAccess.WRITE)
@@ -266,7 +270,8 @@ func _save_token(token_to_save: String):
 
 # --- WebSocket Message Handling ---
 func _process(_delta: float) -> void:
-	if use_threading and is_connected_db():
+	# The worker delivers the initial identity before the session is ready.
+	if use_threading and _accepting_packets:
 		_process_results_asynchronously()
 
 func _invalidate_delivery() -> void:
@@ -279,10 +284,12 @@ func _begin_connection_generation() -> void:
 	_accepting_packets = true
 
 func _on_transport_disconnected() -> void:
+	_connecting = false
 	_invalidate_delivery()
 	disconnected.emit()
 
 func _on_transport_error(code: int, reason: String) -> void:
+	_connecting = false
 	_invalidate_delivery()
 	connection_error.emit(code, reason)
 
@@ -472,6 +479,7 @@ func _handle_parsed_message(message_resource: Resource):
 		if generation != _connection_generation:
 			return
 		_busy_retries = 0
+		_connecting = false
 		_session_ready = true
 		print_log("SpacetimeDBClient: Received Identity Token Message.")
 		_identity = identity_token.identity
@@ -578,13 +586,14 @@ func _handle_parsed_message(message_resource: Resource):
 			printerr("SpacetimeDBClient: Reducer timed out before the response message arrived")
 		return
 	elif message_resource is ProcedureResultMessage:
-		var request_id = message_resource.request_id
-		var procedure_call : SpacetimeDBProcedureCall = _pending_procedure_call.get(request_id)
-		_pending_procedure_call.erase(request_id)
-		if not procedure_call:
-			printerr("SpacetimeDBClient: Pending procedure call for request_id %s not found"% request_id)
-		procedure_call.on_response(message_resource)
-		procedure_call_response.emit(message_resource)
+		var message: ProcedureResultMessage = message_resource
+		var procedure_call := _pending_procedure_call.get(message.request_id) as SpacetimeDBProcedureCall
+		if procedure_call == null:
+			return
+		_pending_procedure_call.erase(message.request_id)
+		_deserializer.decode_procedure_result(message, procedure_call.return_type_bsatn)
+		procedure_call.on_response(message)
+		procedure_call_response.emit(message)
 	else:
 		print_log("SpacetimeDBClient: Received unhandled message resource type: " + message_resource.get_class())
 
@@ -612,15 +621,24 @@ func _handle_transaction_update(update_sets : TransactionUpdateMessage):
 func connect_db(host_url: String, database_name: String, options: SpacetimeDBConnectionOptions = null):
 	if not options:
 		options = SpacetimeDBConnectionOptions.new()
-	var host_changed: bool = self.base_url != host_url.trim_suffix("/")
-	if (host_changed or self.database_name != database_name.to_lower()) and _is_initialized:
-		disconnect_db(true)
-		# Anonymous credentials belong to their issuing host.
-		if host_changed:
-			_token = ""
+	host_url = host_url.trim_suffix("/")
+	database_name = database_name.to_lower()
+	var session_host := options.session_host if not options.session_host.is_empty() else host_url
+	if _is_initialized:
+		var host_changed := self.base_url != host_url
+		var session_changed := _session_host != session_host or self.database_name != database_name
+		if host_changed or session_changed:
+			if session_changed:
+				_session_id = ""
+			if host_changed:
+				_token = ""
+			_disconnect_transport(true)
+		elif _connecting or is_connected_db():
+			return
 	connection_options = options
-	self.base_url = host_url.trim_suffix("/")
-	self.database_name = database_name.to_lower()
+	_session_host = session_host
+	self.base_url = host_url
+	self.database_name = database_name
 	self.compression = options.compression
 	self.one_time_token = options.one_time_token
 	if not options.token.is_empty():
@@ -648,17 +666,15 @@ func connect_db(host_url: String, database_name: String, options: SpacetimeDBCon
 			_create_rest_api()
 		if _connection == null:
 			_create_connection()
-		if _connection.is_connected_db() or _connection._connection_requested:
-			return
-		# Already initialized, just need token and connect
+		_connecting = true
 		_load_token_or_request()
 
 func reconnect_db(clear_db: bool = false):
 	if not _is_initialized:
 		printerr("SpacetimeDBClient: not initialized. connect with connect_db() first")
 		return
-	if is_connected_db():
-		printerr("SpacetimeDBClient: Already connected")
+	if _connecting or is_connected_db():
+		printerr("SpacetimeDBClient: Already connected or connecting")
 		return
 	if clear_db:
 		_reset_connection_cache()
@@ -667,6 +683,11 @@ func reconnect_db(clear_db: bool = false):
 
 func disconnect_db(clear_db: bool = false):
 	_session_id = ""
+	_disconnect_transport(clear_db)
+
+
+func _disconnect_transport(clear_db: bool) -> void:
+	_connecting = false
 	_invalidate_delivery()
 	if clear_db and _local_db != null:
 		_reset_connection_cache()
@@ -691,7 +712,7 @@ func disconnect_db(clear_db: bool = false):
 		disconnected.emit()
 
 func is_connected_db() -> bool:
-	return _connection and _connection.is_connected_db()
+	return _session_ready and _connection != null and _connection.is_connected_db()
 
 ## The untyped local database instance, use the generated .Db property for querying
 func get_local_database() -> LocalDatabase:
@@ -704,7 +725,7 @@ func get_token() -> StringName:
 	return _token
 
 func subscribe(queries: PackedStringArray) -> SpacetimeDBSubscription:
-	if not is_connected_db() or not _session_ready:
+	if not is_connected_db():
 		printerr("SpacetimeDBClient: Cannot subscribe, not connected.")
 		return SpacetimeDBSubscription.fail(ERR_CONNECTION_ERROR)
 
@@ -752,7 +773,7 @@ func subscribe(queries: PackedStringArray) -> SpacetimeDBSubscription:
 	return subscription
 
 func unsubscribe(query_id: int, send_deletes: UnsubscribeMessage.UnsubscribeFlags = UnsubscribeMessage.UnsubscribeFlags.Default) -> Error:
-	if not is_connected_db() or not _session_ready:
+	if not is_connected_db():
 		printerr("SpacetimeDBClient: Cannot unsubscribe, not connected.")
 		return ERR_CONNECTION_ERROR
 
@@ -789,7 +810,7 @@ func _can_save_one_off() -> bool:
 
 ## Results always reach the callback; saved cache rows require no managed subscriptions.
 func one_off_query(query: String, callback: Callable = func(ctx: OneOffQueryResponseMessage)->void: return, save:bool = false) -> Error:
-	if not is_connected_db() or not _session_ready:
+	if not is_connected_db():
 		printerr("SpacetimeDBClient: Cannot call a one off query, not connected.")
 		return ERR_CONNECTION_ERROR
 	if save and not _can_save_one_off():
@@ -814,7 +835,7 @@ func one_off_query(query: String, callback: Callable = func(ctx: OneOffQueryResp
 	return OK
 
 func call_reducer(reducer_name: String, args: Array = [], types: Array = []) -> SpacetimeDBReducerCall:
-	if not is_connected_db() or not _session_ready:
+	if not is_connected_db():
 		printerr("SpacetimeDBClient: Cannot call reducer, not connected.")
 		return SpacetimeDBReducerCall.fail(ERR_CONNECTION_ERROR)
 
@@ -854,7 +875,7 @@ func call_reducer(reducer_name: String, args: Array = [], types: Array = []) -> 
 	return SpacetimeDBReducerCall.fail(ERR_CONNECTION_ERROR)
 
 func call_procedure(procedure_name: String, args: Array = [], types: Array = [], return_type: StringName = &"") -> SpacetimeDBProcedureCall:
-	if not is_connected_db() or not _session_ready:
+	if not is_connected_db():
 		printerr("SpacetimeDBClient: Cannot call procedure, not connected.")
 		return SpacetimeDBProcedureCall.fail(ERR_CONNECTION_ERROR)
 

@@ -222,6 +222,9 @@ func _process(delta: float) -> void:
 				return
 			if code == -1:
 				connection_error.emit(code, "Abnormal closure")
+				# A synchronous error handler may already be opening the next socket.
+				if _connection_requested:
+					return
 			else:
 				_print_log("SpacetimeDBConnection: Connection closed (Code: %d, Reason: %s)" % [code, reason])
 			disconnected.emit()

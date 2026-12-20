@@ -2,6 +2,8 @@ extends Resource
 class_name ProcedureResultMessage
 
 
+# Only the main thread knows whether the pending call still belongs to the session.
+var return_bytes: PackedByteArray
 @export var result_ok: Variant
 @export var result_err: Variant
 @export var timestamp: int
