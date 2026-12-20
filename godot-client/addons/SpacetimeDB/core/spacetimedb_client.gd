@@ -431,9 +431,9 @@ func _on_packet_decode_failed(reason: String, generation: int = -1) -> void:
 		return
 	_invalidate_delivery()
 	printerr("SpacetimeDBClient: ", reason)
-	connection_error.emit(ERR_PARSE_ERROR, reason)
 	if _connection != null and _connection.is_connected_db():
 		_connection.disconnect_from_server(1002, "Invalid server packet")
+	connection_error.emit(ERR_PARSE_ERROR, reason)
 
 func _parse_packet_and_get_resource(bsatn_bytes: PackedByteArray, generation: int) -> Array[Resource]:
 	if not _deserializer or bsatn_bytes.is_empty(): return []
@@ -632,8 +632,12 @@ func connect_db(host_url: String, database_name: String, options: SpacetimeDBCon
 				_session_id = ""
 			if host_changed:
 				_token = ""
+			# A disconnected callback must not reopen the previous endpoint.
+			_connecting = true
 			_disconnect_transport(true)
-		elif _connecting or is_connected_db():
+			if not _connecting:
+				return
+		elif _connection_active():
 			return
 	connection_options = options
 	_session_host = session_host
@@ -673,8 +677,7 @@ func reconnect_db(clear_db: bool = false):
 	if not _is_initialized:
 		printerr("SpacetimeDBClient: not initialized. connect with connect_db() first")
 		return
-	if _connecting or is_connected_db():
-		printerr("SpacetimeDBClient: Already connected or connecting")
+	if _connection_active():
 		return
 	if clear_db:
 		_reset_connection_cache()
@@ -682,12 +685,17 @@ func reconnect_db(clear_db: bool = false):
 	connect_db(base_url, database_name, connection_options)
 
 func disconnect_db(clear_db: bool = false):
+	_connecting = false
 	_session_id = ""
 	_disconnect_transport(clear_db)
 
 
+func _connection_active() -> bool:
+	# A socket closing after a parser error still owns the transport until CLOSED.
+	return _connecting or (_connection != null and _connection.is_connected_db())
+
+
 func _disconnect_transport(clear_db: bool) -> void:
-	_connecting = false
 	_invalidate_delivery()
 	if clear_db and _local_db != null:
 		_reset_connection_cache()
