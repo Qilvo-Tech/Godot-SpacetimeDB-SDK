@@ -325,35 +325,34 @@ func read_bsatn_row_list(spb: StreamPeerBuffer) -> Array[PackedByteArray]:
 
 #region --- Core Deserialization Logic ---
 
-# Helper to get a primitive reader Callable based on a BSATN type string.
-func _get_primitive_reader_from_bsatn_type(bsatn_type_str: StringName) -> Callable:
+func _read_primitive(spb: StreamPeerBuffer, bsatn_type_str: StringName) -> Variant:
 	match bsatn_type_str:
-		&"U64": return Callable(self, "read_u64_le")
-		&"I64": return Callable(self, "read_i64_le")
-		&"F64": return Callable(self, "read_f64_le")
-		&"U32": return Callable(self, "read_u32_le")
-		&"I32": return Callable(self, "read_i32_le")
-		&"F32": return Callable(self, "read_f32_le")
-		&"U16": return Callable(self, "read_u16_le")
-		&"I16": return Callable(self, "read_i16_le")
-		&"U8": return Callable(self, "read_u8")
-		&"I8": return Callable(self, "read_i8")
-		&"U128": return Callable(self, "read_u128")
-		&"__identity__": return Callable(self, "read_identity")
-		&"__connection_id__": return Callable(self, "read_connection_id")
-		&"__timestamp_micros_since_unix_epoch__": return Callable(self, "read_timestamp")
-		&"__time_duration_micros__": return Callable(self, "read_timestamp")
-		&"scheduled_at": return Callable(self, "read_scheduled_at")
-		&"Bool": return Callable(self, "read_bool")
-		&"String": return Callable(self, "read_string_with_u32_len")
-		&"SubscribeAppliedMessage": return Callable(self, "_read_subscripton_applied_message")
-		&"UnsubscribeAppliedMessage": return Callable(self, "_read_unsubscription_applied_message")
-		&"SubscriptionErrorMessage": return Callable(self, "_read_subscription_error_message")
-		&"TransactionUpdateMessage": return Callable(self, "_read_transaction_update_message")
-		&"OneOffQueryResponseMessage": return Callable(self, "_read_one_off_query_message")
-		#&"ReducerResultMessage": return Callable(self, "_read_reducer_result_message")
-		&"ProcedureResultMessage": return Callable(self, "_read_procedure_result_message")
-		_: return Callable() # Return invalid Callable if type is not primitive/known
+		&"U64": return read_u64_le(spb)
+		&"I64": return read_i64_le(spb)
+		&"F64": return read_f64_le(spb)
+		&"U32": return read_u32_le(spb)
+		&"I32": return read_i32_le(spb)
+		&"F32": return read_f32_le(spb)
+		&"U16": return read_u16_le(spb)
+		&"I16": return read_i16_le(spb)
+		&"U8": return read_u8(spb)
+		&"I8": return read_i8(spb)
+		&"U128": return read_u128(spb)
+		&"__identity__": return read_identity(spb)
+		&"__connection_id__": return read_connection_id(spb)
+		&"__timestamp_micros_since_unix_epoch__": return read_timestamp(spb)
+		&"__time_duration_micros__": return read_timestamp(spb)
+		&"__uuid__": return read_u128(spb).hex_encode()
+		&"scheduled_at": return read_scheduled_at(spb)
+		&"Bool": return read_bool(spb)
+		&"String": return read_string_with_u32_len(spb)
+		&"SubscribeAppliedMessage": return _read_subscripton_applied_message(spb)
+		&"UnsubscribeAppliedMessage": return _read_unsubscription_applied_message(spb)
+		&"SubscriptionErrorMessage": return _read_subscription_error_message(spb)
+		&"TransactionUpdateMessage": return _read_transaction_update_message(spb)
+		&"OneOffQueryResponseMessage": return _read_one_off_query_message(spb)
+		&"ProcedureResultMessage": return _read_procedure_result_message(spb)
+		_: return null
 
 
 ## Populates the value property of a sumtype enum
@@ -728,22 +727,18 @@ func _parse_generic_type(spb:StreamPeerBuffer, bsatn_type:StringName)-> Variant:
 		return _read_result(spb, bsatn_type.trim_prefix("ret_"))
 	elif NATIVE_ARRAYLIKE.has(bsatn_type):
 		return _read_native_arraylike(spb, bsatn_type)
+	var value: Variant = _read_primitive(spb, bsatn_type)
+	if value != null or has_error():
+		return value
+
 	var script: GDScript
 	if _schema.core_types.has(bsatn_type):
-		var reader_callablce := _get_primitive_reader_from_bsatn_type(bsatn_type)
-		## directly handle server messages
-		if reader_callablce.is_valid():
-			return reader_callablce.call(spb)
-		else:
-			script = _schema.get_core_type_script(bsatn_type)
+		script = _schema.get_core_type_script(bsatn_type)
 	elif _schema.module_types.has(bsatn_type):
 		script = _schema.get_type_script(bsatn_type)
 	else:
-		var primitive_reader = _get_primitive_reader_from_bsatn_type(bsatn_type)
-		if primitive_reader.is_valid():
-			return primitive_reader.call(spb)
-
-		_set_error("unknown bsatn_type: %s" % bsatn_type )
+		_set_error("unknown bsatn_type: %s" % bsatn_type)
+		return null
 	if not script:
 		_set_error("script: %s is empty or can't instantiate" % script)
 
@@ -757,24 +752,12 @@ func _parse_generic_type(spb:StreamPeerBuffer, bsatn_type:StringName)-> Variant:
 
 	for prop: StringName in result_resource.BSATN_TYPES.keys():
 		var bsatn_type_str: StringName = result_resource.BSATN_TYPES.get(prop)
-		var reader_callablce := _get_primitive_reader_from_bsatn_type(bsatn_type_str)
-		if reader_callablce.is_valid():
-			var value: Variant = reader_callablce.call(spb)
-			if has_error(): return null
-			result_resource[prop] = value
-		elif _schema.module_types.has(bsatn_type_str) or _schema.core_types.has(bsatn_type_str) or bsatn_type_str.begins_with("opt_") or bsatn_type_str.begins_with("ret_") or NATIVE_ARRAYLIKE.has(bsatn_type_str):
-			var value: Variant = _parse_generic_type(spb, bsatn_type_str)
-			if has_error(): return null
-			result_resource[prop] = value
-		elif bsatn_type_str.begins_with("vec_"):
-			var result_type_array: Variant = _parse_generic_type(spb, bsatn_type_str)
-			if has_error(): return null
-			var temp_arr = result_resource[prop]
-			temp_arr.append_array(result_type_array)
-			result_resource[prop] = temp_arr
+		var field: Variant = _parse_generic_type(spb, bsatn_type_str)
+		if has_error(): return null
+		if bsatn_type_str.begins_with("vec_") and result_resource[prop] is Array:
+			result_resource[prop].append_array(field)
 		else:
-			_set_error("unknown bsatn_type: %s for prop %s in %s" % [bsatn_type_str, prop, bsatn_type])
-			return null
+			result_resource[prop] = field
 	return result_resource
 
 ##endregion
