@@ -104,8 +104,8 @@ func send_bytes(bytes: PackedByteArray) -> Error:
 		total_bytes.emit(_total_bytes_send, _total_bytes_received)
 	return err
 
-func connect_to_database(base_url: String, database_name: String, connection_id: String, confirmed_reads: bool, session_id: String):
-	if _is_connected or _connection_requested:
+func connect_to_database(base_url: String, database_name: String, connection_id: String, confirmed_reads: bool, session_id: String = "") -> void:
+	if is_active():
 		_print_log("SpacetimeDBConnection: Already connected or connecting.")
 		return
 
@@ -123,7 +123,9 @@ func connect_to_database(base_url: String, database_name: String, connection_id:
 
 	# --- Add Query Parameters ---
 	# Start with connection_id
-	var query_params := "?connection_id=" + connection_id + "&session_id=" + session_id
+	var query_params := "?connection_id=" + connection_id
+	if not session_id.is_empty():
+		query_params += "&session_id=" + session_id.uri_encode()
 	# Add compression preference
 	# Convert enum value to string for the URL parameter
 	var compression_str : String
@@ -163,6 +165,9 @@ func disconnect_from_server(code: int = 1000, reason: String = "Client initiated
 		_print_log("SpacetimeDBConnection: Closing connection...")
 		_websocket.close(code, reason)
 		get_tree().auto_accept_quit = false
+
+func is_active() -> bool:
+	return _is_connected or _connection_requested
 
 func is_connected_db() -> bool:
 	return _is_connected
@@ -209,7 +214,7 @@ func _process(delta: float) -> void:
 		WebSocketPeer.STATE_CLOSED:
 			var code := _websocket.get_close_code()
 			var reason := _websocket.get_close_reason()
-			var was_active := _is_connected or _connection_requested
+			var was_active := is_active()
 			# Handlers may immediately start another connection.
 			_is_connected = false
 			_connection_requested = false

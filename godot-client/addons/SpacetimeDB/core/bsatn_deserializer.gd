@@ -545,9 +545,13 @@ func decode_procedure_result(message: ProcedureResultMessage, return_type: Strin
 	var stream := StreamPeerBuffer.new()
 	stream.data_array = message.return_bytes
 	message.return_bytes = PackedByteArray()
-	message.result_ok = reader._parse_generic_type(stream, return_type)
+	var value: Variant = reader._parse_generic_type(stream, return_type)
 	if reader.has_error():
 		message.result_err = reader.get_last_error()
+	elif stream.get_available_bytes() != 0:
+		message.result_err = "Unexpected trailing bytes in procedure result"
+	else:
+		message.result_ok = value
 
 
 func _read_transaction_update_message(spb: StreamPeerBuffer) -> TransactionUpdateMessage:

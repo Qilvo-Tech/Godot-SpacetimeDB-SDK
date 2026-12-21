@@ -71,9 +71,9 @@ func _check_payload(value: RustEnum, expected_hex: String, label: String) -> voi
 
 func _check_invalid_tags() -> void:
 	var writer := BSATNSerializer.new(null)
-	for tag in [-1, 255]:
+	for invalid in [_primitive(-1, 1), _primitive(255, 1), _primitive(4, 42)]:
 		_checks += 1
-		var bytes := writer._serialize_arguments([_primitive(tag, 1)], [&"Payload"])
+		var bytes := writer._serialize_arguments([invalid], [&"Payload"])
 		if not writer.has_error() or not bytes.is_empty():
 			_failures += 1
 	var stream := StreamPeerBuffer.new()
